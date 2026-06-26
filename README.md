@@ -47,6 +47,40 @@ passmgr restore --in backup.json --recovery-key-file recovery.key
 
 vault 默认路径：`~/.passmgr/vault.json`（权限 0600）。
 
+## REST API
+
+```bash
+passmgr serve [--addr 127.0.0.1:8080] [--token <t>] [--vault <path>]
+```
+
+- 默认只监听 `127.0.0.1`，不对外暴露。
+- token 优先级：`--token` > 环境变量 `PASSMGR_API_TOKEN` > `~/.passmgr/api_token`（缺省自动生成，0600）。
+- 所有 `/api/v1/*`（除 health）需 `Authorization: Bearer <token>`；身份用 `X-User-Id` 头。
+- 无状态：每个请求按需派生 masterKey 解出 DEK，处理完即清零。
+
+| 方法 & 路径 | 说明 | 请求体 |
+|------|------|------|
+| `GET /api/v1/health` | 健康检查（免认证） | — |
+| `POST /api/v1/init` | 初始化 vault | — |
+| `POST /api/v1/passwords` | 生成密码 | `{site,keyword,username,mode,rules}` |
+| `GET /api/v1/passwords?term=x` | 查询 | — |
+| `PUT /api/v1/passwords/{id}` | 更新（版本+1） | — |
+| `POST /api/v1/export` | 导出 | `{generate_recovery_key:bool, recovery_key:string}` |
+| `POST /api/v1/restore` | 恢复 | `{backup:{...}, recovery_key:string}` |
+
+示例：
+
+```bash
+curl -X POST localhost:8080/api/v1/init \
+  -H "Authorization: Bearer $TOKEN" -H "X-User-Id: alice"
+
+curl -X POST localhost:8080/api/v1/passwords \
+  -H "Authorization: Bearer $TOKEN" -H "X-User-Id: alice" \
+  -d '{"site":"https://github.com","keyword":"git","mode":"derived"}'
+```
+
+状态码：`401` token 无效 · `403` userid 不符/换主机 · `409` 已初始化 · `503` machine-id 不可用。
+
 ## 两种密码模式
 
 - `derived`（默认）：密码由 `DEK + 站点 + 关键字 + 版本号` 确定性派生，不落盘密文；`update` 递增版本号即得新密码。

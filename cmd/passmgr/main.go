@@ -11,10 +11,14 @@
 package main
 
 import (
+	"encoding/base64"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
+	"path/filepath"
 
+	"passmgr/internal/api"
 	"passmgr/internal/crypto"
 	"passmgr/internal/model"
 	"passmgr/internal/service"
@@ -43,6 +47,8 @@ func main() {
 		err = cmdExport(args)
 	case "restore":
 		err = cmdRestore(args)
+	case "serve":
+		err = cmdServe(args)
 	case "-h", "--help", "help":
 		usage()
 		return
@@ -69,11 +75,13 @@ func usage() {
   passmgr export  --userid <id> --out <backup.json> --gen-recovery-key <recovery.key>
   passmgr export  --userid <id> --out <backup.json> --recovery-key-file <recovery.key>
   passmgr restore --in <backup.json> --recovery-key-file <recovery.key>
+  passmgr serve   [--addr 127.0.0.1:8080] [--token <t> | 环境变量 PASSMGR_API_TOKEN]
 
 说明:
   - 加密密钥由 userid + 本机特征 + 固定salt 派生，换主机后旧库无法解密。
   - machine-id 不可用时系统不可用；跨机迁移请使用 export/restore + 恢复密钥文件。
   - 恢复密钥文件长度必须 ≥ 4096 字符（建议用 --gen-recovery-key 自动生成）。
+  - serve 仅监听本机，需 Authorization: Bearer <token> 与 X-User-Id 头。
 `)
 }
 
@@ -256,4 +264,62 @@ func cmdRestore(args []string) error {
 	}
 	fmt.Printf("已在本机恢复密码库: %s\n", vaultPath())
 	return nil
+}
+
+func cmdServe(args []string) error {
+	fs := flag.NewFlagSet("serve", flag.ExitOnError)
+	addr := fs.String("addr", "127.0.0.1:8080", "监听地址（默认仅本机）")
+	token := fs.String("token", "", "Bearer token（缺省则用环境变量或自动生成）")
+	vault := fs.String("vault", "", "vault 路径（缺省用默认路径）")
+	fs.Parse(args)
+
+	vp := *vault
+	if vp == "" {
+		vp = vaultPath()
+	}
+	tok, err := resolveToken(*token)
+	if err != nil {
+		return err
+	}
+
+	srv := api.New(tok, vp)
+	httpSrv := &http.Server{Addr: *addr, Handler: srv.Handler()}
+
+	fmt.Printf("passmgr REST API 监听于 http://%s\n", *addr)
+	fmt.Printf("Bearer token: %s\n", tok)
+	fmt.Printf("vault: %s\n", vp)
+	fmt.Println("提示: 请求需带 'Authorization: Bearer <token>' 与 'X-User-Id: <userid>'")
+	return httpSrv.ListenAndServe()
+}
+
+// resolveToken 按优先级确定 token：参数 > 环境变量 > token 文件 > 自动生成并写入文件。
+func resolveToken(flagToken string) (string, error) {
+	if flagToken != "" {
+		return flagToken, nil
+	}
+	if env := os.Getenv("PASSMGR_API_TOKEN"); env != "" {
+		return env, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	tokenPath := filepath.Join(home, ".passmgr", "api_token")
+	if b, err := os.ReadFile(tokenPath); err == nil && len(b) > 0 {
+		return string(b), nil
+	}
+	// 自动生成 32 字节随机 token 并写入文件（0600）。
+	raw, err := crypto.RandomBytes(32)
+	if err != nil {
+		return "", err
+	}
+	tok := base64.RawURLEncoding.EncodeToString(raw)
+	if err := os.MkdirAll(filepath.Dir(tokenPath), 0o700); err != nil {
+		return "", err
+	}
+	if err := os.WriteFile(tokenPath, []byte(tok), 0o600); err != nil {
+		return "", err
+	}
+	fmt.Printf("已生成 API token 并写入: %s\n", tokenPath)
+	return tok, nil
 }

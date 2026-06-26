@@ -215,30 +215,38 @@ func (s *Service) reveal(e *model.Entry) (string, error) {
 	}
 }
 
-// Export 生成加密备份：用恢复密钥再封装一份 DEK，连同记录写出备份文件。
-// recoveryKeyContent 必须 ≥ MinRecoveryKeyLen（已在外层校验）。
-func (s *Service) Export(outPath string, recoveryKeyContent []byte) error {
+// BuildBackup 在内存中生成加密备份：用恢复密钥再封装一份 DEK，连同记录返回。
+// recoveryKeyContent 必须 ≥ MinRecoveryKeyLen。供 API 与 CLI 复用。
+func (s *Service) BuildBackup(recoveryKeyContent []byte) (*Backup, error) {
 	if err := crypto.ValidateRecoveryKey(recoveryKeyContent); err != nil {
-		return err
+		return nil, err
 	}
 	salt, err := crypto.RandomBytes(16)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	rk := crypto.DeriveRecoveryKey(recoveryKeyContent, salt)
 	defer crypto.Zero(rk)
 
 	cipherDEK, nonce, err := crypto.Encrypt(rk, s.dek)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	b := Backup{
+	return &Backup{
 		Version:      1,
 		UserID:       s.v.UserID,
 		RecoverySalt: salt,
 		DEKRecovery:  cipherDEK,
 		DEKRecNonce:  nonce,
 		Entries:      s.v.Entries,
+	}, nil
+}
+
+// Export 生成加密备份并写出备份文件（CLI 用）。
+func (s *Service) Export(outPath string, recoveryKeyContent []byte) error {
+	b, err := s.BuildBackup(recoveryKeyContent)
+	if err != nil {
+		return err
 	}
 	data, err := json.MarshalIndent(b, "", "  ")
 	if err != nil {
@@ -247,23 +255,14 @@ func (s *Service) Export(outPath string, recoveryKeyContent []byte) error {
 	return os.WriteFile(outPath, data, 0o600)
 }
 
-// Restore 在新主机上从备份恢复：
-//  1. 校验本机 machine-id（无效则拒绝，由 DeriveMasterKey 保证）；
+// RestoreBackup 从内存中的备份恢复到新主机 vault（API 与 CLI 复用）：
+//  1. 校验恢复密钥长度与本机 machine-id；
 //  2. 用恢复密钥解出 DEK；
-//  3. 用「新主机」的 masterKey 重新封装 DEK，写出新的本机 vault。
-func Restore(vaultPath, backupPath string, recoveryKeyContent []byte) error {
+//  3. 用「新主机」masterKey 重新封装 DEK，写出本机 vault。
+func RestoreBackup(vaultPath string, b *Backup, recoveryKeyContent []byte) error {
 	if err := crypto.ValidateRecoveryKey(recoveryKeyContent); err != nil {
 		return err
 	}
-	data, err := os.ReadFile(backupPath)
-	if err != nil {
-		return err
-	}
-	var b Backup
-	if err := json.Unmarshal(data, &b); err != nil {
-		return fmt.Errorf("解析备份文件失败: %w", err)
-	}
-
 	// 用恢复密钥解出 DEK。
 	rk := crypto.DeriveRecoveryKey(recoveryKeyContent, b.RecoverySalt)
 	defer crypto.Zero(rk)
@@ -292,6 +291,19 @@ func Restore(vaultPath, backupPath string, recoveryKeyContent []byte) error {
 		Entries:        b.Entries,
 	}
 	return store.Save(vaultPath, v)
+}
+
+// Restore 从备份文件恢复（CLI 用）。
+func Restore(vaultPath, backupPath string, recoveryKeyContent []byte) error {
+	data, err := os.ReadFile(backupPath)
+	if err != nil {
+		return err
+	}
+	var b Backup
+	if err := json.Unmarshal(data, &b); err != nil {
+		return fmt.Errorf("解析备份文件失败: %w", err)
+	}
+	return RestoreBackup(vaultPath, &b, recoveryKeyContent)
 }
 
 // newID 由站点/关键字/时间派生一个简短 ID。
